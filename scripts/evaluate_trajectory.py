@@ -12,18 +12,10 @@ import numpy as np
 def load_traj(path):
     t, xyz, quat = [], [], []
     with open(path, newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
+        for row in csv.DictReader(f):
             t.append(float(row["timestamp"]))
-            xyz.append([float(row["x"]), float(row["y"]), float(row["z"])])
-            quat.append(
-                [
-                    float(row["qx"]),
-                    float(row["qy"]),
-                    float(row["qz"]),
-                    float(row["qw"]),
-                ]
-            )
+            xyz.append([float(row[axis]) for axis in ("x", "y", "z")])
+            quat.append([float(row[axis]) for axis in ("qx", "qy", "qz", "qw")])
     return np.array(t), np.array(xyz), np.array(quat)
 
 
@@ -34,6 +26,33 @@ def interpolate(t_src, x_src, t_query):
     return out
 
 
+def position_errors(estimated, ground_truth):
+    t_est, p_est, _ = load_traj(estimated)
+    t_gt, p_gt, _ = load_traj(ground_truth)
+    reference = interpolate(t_gt, p_gt, t_est)
+    return t_est, np.linalg.norm(p_est - reference, axis=1)
+
+
+def summarize_errors(distances):
+    # Both trajectories use the same world frame, so ATE needs no Sim(3) alignment.
+    rmse = float(np.sqrt(np.mean(distances**2)))
+    return {
+        "rmse_m": rmse,
+        "ate_rmse_m": rmse,
+        "mae_m": float(np.mean(distances)),
+        "final_error_m": float(distances[-1]) if len(distances) else float("nan"),
+    }
+
+
+def write_metrics(path, errors, samples):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["metric", "value"])
+        writer.writerows((name, f"{value:.6f}") for name, value in errors.items())
+        writer.writerow(["samples", samples])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--estimated", default="output/estimated_trajectory.csv")
@@ -42,29 +61,12 @@ def main():
     parser.add_argument("--metrics", default="results/metrics.csv")
     args = parser.parse_args()
 
-    t_est, p_est, _ = load_traj(args.estimated)
-    t_gt, p_gt, _ = load_traj(args.gt)
-
-    p_gt_i = interpolate(t_gt, p_gt, t_est)
-    err = p_est - p_gt_i
-    dist = np.linalg.norm(err, axis=1)
-    rmse = float(np.sqrt(np.mean(dist**2)))
-    ate = rmse  # same world frame, no Sim(3) alignment
-    mae = float(np.mean(dist))
-    final = float(dist[-1]) if len(dist) else float("nan")
-
-    Path(args.metrics).parent.mkdir(parents=True, exist_ok=True)
-    with open(args.metrics, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["metric", "value"])
-        w.writerow(["rmse_m", f"{rmse:.6f}"])
-        w.writerow(["ate_rmse_m", f"{ate:.6f}"])
-        w.writerow(["mae_m", f"{mae:.6f}"])
-        w.writerow(["final_error_m", f"{final:.6f}"])
-        w.writerow(["samples", str(len(dist))])
+    timestamps, distances = position_errors(args.estimated, args.gt)
+    errors = summarize_errors(distances)
+    write_metrics(args.metrics, errors, len(distances))
 
     fig, ax = plt.subplots(figsize=(5, 3.5))
-    ax.plot(t_est, dist)
+    ax.plot(timestamps, distances)
     ax.set_xlabel("time (s)")
     ax.set_ylabel("error (m)")
     ax.set_title("Position error")
@@ -72,10 +74,10 @@ def main():
     fig.tight_layout()
     fig.savefig(args.out, dpi=120)
 
-    print(f"RMSE      : {rmse:.4f} m")
-    print(f"ATE RMSE  : {ate:.4f} m")
-    print(f"MAE       : {mae:.4f} m")
-    print(f"final err : {final:.4f} m")
+    print(f"RMSE      : {errors['rmse_m']:.4f} m")
+    print(f"ATE RMSE  : {errors['ate_rmse_m']:.4f} m")
+    print(f"MAE       : {errors['mae_m']:.4f} m")
+    print(f"final err : {errors['final_error_m']:.4f} m")
     print("wrote", args.out)
     print("wrote", args.metrics)
 
